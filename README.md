@@ -1,6 +1,6 @@
 # comms
 
-A Rust library for IPC using named pipes/sockets with pub/sub, presence events, and typed message framing.
+High level abstraction for Rust to Rust IPC.
 
 ## Quick Examples
 
