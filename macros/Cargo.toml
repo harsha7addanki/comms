@@ -2,6 +2,12 @@
 name = "comms-macros"
 version = "0.1.0"
 edition = "2024"
+readme = "../README.md"
+description = "Macros for comms."
+license = "Apache-2.0"
+license-file= "../LICENSE"
+homepage = "https://github.com/harsha7addanki/comms"
+repository = "https://github.com/harsha7addanki/comms"
 
 [lib]
 proc-macro = true
