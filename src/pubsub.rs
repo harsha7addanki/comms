@@ -1,3 +1,24 @@
+//! Publish/subscribe broker with presence events, built on the IPC transport.
+//!
+//! A [`crate::pubsub::PubSubBroker`] accepts client connections on a named
+//! endpoint. Clients connect through
+//! [`crate::pubsub::Publisher`] and [`crate::pubsub::Subscriber`]:
+//!
+//! - Publishers identify themselves (optionally with a client id) and publish
+//!   messages to topics.
+//! - Subscribers subscribe to topics (or to presence events) and receive
+//!   [`crate::pubsub::PubSubEvent`]s either pull-style with
+//!   [`crate::pubsub::Subscriber::next_event`] or as a
+//!   [`futures::Stream`] with [`crate::pubsub::Subscriber::into_stream`].
+//!
+//! The broker tracks presence: identified clients emit `Connected` and
+//! `Disconnected` presence events. Presence-only subscribers never receive
+//! regular topic messages, and anonymous publishers never emit presence events.
+//!
+//! Message type `T` must implement [`crate::pubsub::PubSubMessage`] (a blanket
+//! impl covers any `T: Debug + Clone + PartialEq + Serialize +
+//! DeserializeOwned + Send + Sync + 'static`).
+
 use interprocess::local_socket::tokio::Stream;
 use serde::{Serialize, de::DeserializeOwned};
 use dashmap::DashMap;
@@ -7,41 +28,66 @@ use thiserror::Error;
 
 use crate::{CommError, ipc::{CommClient, CommServer}, ipc_messages, socket::TypedSocket};
 
+/// Error type for pub/sub operations.
 #[derive(Debug, Error)]
 pub enum PubSubError {
+    /// The underlying IPC transport failed.
     #[error("IPC transport error: {0}")]
     Transport(#[from] CommError),
 
+    /// The broker rejected or failed to confirm a subscription to `topic`.
     #[error("Broker failed to confirm subscription to '{0}'")]
     SubscriptionFailed(String),
 }
 
 ipc_messages! {
+    /// A presence event emitted by the broker when an identified client
+    /// connects or disconnects.
     pub enum PresenceEvent {
+        /// An identified client connected with `client_id`.
         Connected { client_id: String },
+        /// An identified client disconnected with `client_id`.
         Disconnected { client_id: String },
     }
 
+    /// An event delivered to subscribers.
     pub enum PubSubEvent<T> {
+        /// A message published to `topic`.
         Message { topic: String, message: T },
+        /// A presence event (`Connected` or `Disconnected`).
         Presence(PresenceEvent),
     }
 
+    /// A request sent by a client to the broker.
     pub enum PubSubReq<T> {
+        /// Identify this connection with `client_id`, enabling presence events.
         Identify(String),
+        /// Subscribe to `topic` to receive messages published to it.
         Subscribe(String),
+        /// Subscribe to presence events (`Connected`/`Disconnected`).
         SubscribePresence,
+        /// Publish `message` to `topic`.
         Publish { topic: String, message: T },
     }
-    
+
+    /// A response sent by the broker to a client.
     pub enum PubSubRes<T> {
+        /// The broker confirmed the client's identification.
         Identified,
+        /// The broker confirmed subscription to `topic`.
         Subscribed(String),
+        /// The broker confirmed subscription to presence events.
         PresenceSubscribed,
+        /// An incoming event (a published message or a presence event).
         Event(PubSubEvent<T>),
     }
 }
 
+/// Marker trait for message types that can be published through the broker.
+///
+/// Any type that is `Debug + Clone + PartialEq + Serialize + DeserializeOwned
+/// + Send + Sync + 'static` automatically implements this trait via a blanket
+/// impl, so most message types need no manual implementation.
 pub trait PubSubMessage:
     Debug + Clone + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static
 {}
@@ -50,6 +96,11 @@ impl<T> PubSubMessage for T where
     T: Debug + Clone + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static
 {}
 
+/// A publish/subscribe broker accepting client connections on a named endpoint.
+///
+/// `T` is the message type published to topics. The broker runs until the
+/// returned future is dropped or aborted; each client connection is handled in
+/// its own spawned task.
 pub struct PubSubBroker<T: PubSubMessage> {
     server: CommServer<PubSubRes<T>, PubSubReq<T>>,
     topics: Arc<DashMap<String, broadcast::Sender<T>>>,
@@ -58,6 +109,8 @@ pub struct PubSubBroker<T: PubSubMessage> {
 }
 
 impl<T: PubSubMessage> PubSubBroker<T> {
+    /// Binds to `endpoint` and returns a broker with the given channel
+    /// `capacity` for each topic and presence broadcast channel.
     pub async fn bind(endpoint: &str, capacity: usize) -> Result<Self, Box<CommError>> {
         let server = CommServer::<PubSubRes<T>, PubSubReq<T>>::bind(endpoint).await?;
         let (presence_tx, _) = broadcast::channel(capacity);
@@ -70,6 +123,12 @@ impl<T: PubSubMessage> PubSubBroker<T> {
         })
     }
 
+    /// Accepts and serves client connections forever.
+    ///
+    /// Each connection is handled in a spawned task that processes
+    /// [`PubSubReq`]s: identification, topic subscription, publishing, and
+    /// presence subscription. This method does not return on its own; cancel
+    /// the enclosing task to shut the broker down.
     pub async fn run(self) {
         while let Ok(mut conn) = self.server.accept().await {
             let topics = self.topics.clone();
@@ -155,16 +214,26 @@ impl<T: PubSubMessage> PubSubBroker<T> {
     }
 }
 
+/// A client that publishes messages to topics on a broker endpoint.
 pub struct Publisher<T: PubSubMessage> {
     socket: TypedSocket<PubSubReq<T>, PubSubRes<T>, Stream>,
 }
 
 impl<T: PubSubMessage> Publisher<T> {
+    /// Connects to the broker at `endpoint` as an anonymous client.
+    ///
+    /// Anonymous publishers do not emit presence events. Use [`connect_as`](Self::connect_as)
+    /// to identify the client and emit a `Connected` presence event.
     pub async fn connect(endpoint: &str) -> Result<Self, PubSubError> {
         let socket = CommClient::connect::<PubSubReq<T>, PubSubRes<T>>(endpoint).await?;
         Ok(Self { socket })
     }
 
+    /// Connects to the broker at `endpoint` and identifies this client with
+    /// `client_id`, emitting a `Connected` presence event.
+    ///
+    /// Returns [`PubSubError::SubscriptionFailed`] if the broker does not
+    /// confirm identification.
     pub async fn connect_as(endpoint: &str, client_id: &str) -> Result<Self, PubSubError> {
         let mut pub_client = Self::connect(endpoint).await?;
         pub_client.socket.send(&PubSubReq::Identify(client_id.to_string())).await?;
@@ -174,6 +243,7 @@ impl<T: PubSubMessage> Publisher<T> {
         }
     }
 
+    /// Publishes `message` to `topic`. All subscribers of `topic` receive it.
     pub async fn publish(&mut self, topic: &str, message: T) -> Result<(), PubSubError> {
         self.socket
             .send(&PubSubReq::Publish {
@@ -185,11 +255,16 @@ impl<T: PubSubMessage> Publisher<T> {
     }
 }
 
+/// A client that subscribes to topics or presence events on a broker endpoint.
 pub struct Subscriber<T: PubSubMessage> {
     socket: TypedSocket<PubSubReq<T>, PubSubRes<T>, Stream>,
 }
 
 impl<T: PubSubMessage> Subscriber<T> {
+    /// Connects to the broker at `endpoint` and subscribes to `topic`.
+    ///
+    /// Returns [`PubSubError::SubscriptionFailed`] if the broker does not
+    /// confirm the subscription.
     pub async fn subscribe(endpoint: &str, topic: &str) -> Result<Self, PubSubError> {
         let mut socket = CommClient::connect::<PubSubReq<T>, PubSubRes<T>>(endpoint).await?;
         socket.send(&PubSubReq::Subscribe(topic.to_string())).await?;
@@ -200,6 +275,11 @@ impl<T: PubSubMessage> Subscriber<T> {
         }
     }
 
+    /// Connects to the broker at `endpoint` and subscribes to presence events
+    /// (`Connected`/`Disconnected`).
+    ///
+    /// Returns [`PubSubError::SubscriptionFailed`] if the broker does not
+    /// confirm the subscription.
     pub async fn subscribe_presence(endpoint: &str) -> Result<Self, PubSubError> {
         let mut socket = CommClient::connect::<PubSubReq<T>, PubSubRes<T>>(endpoint).await?;
         socket.send(&PubSubReq::SubscribePresence).await?;
@@ -210,6 +290,9 @@ impl<T: PubSubMessage> Subscriber<T> {
         }
     }
 
+    /// Receives the next event, either a published message or a presence event.
+    ///
+    /// Returns `Ok(None)` when the connection to the broker is closed.
     pub async fn next_event(&mut self) -> Result<Option<PubSubEvent<T>>, PubSubError> {
         match self.socket.recv().await? {
             Some(PubSubRes::Event(ev)) => Ok(Some(ev)),
@@ -217,6 +300,10 @@ impl<T: PubSubMessage> Subscriber<T> {
         }
     }
 
+    /// Converts this subscriber into a [`futures::Stream`] of
+    /// `Result<PubSubEvent<T>, PubSubError>`.
+    ///
+    /// The stream ends when the connection to the broker is closed.
     pub fn into_stream(self) -> impl futures::Stream<Item = Result<PubSubEvent<T>, PubSubError>> {
         futures::stream::unfold(self, |mut sub| async move {
             match sub.next_event().await {

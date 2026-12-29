@@ -1,3 +1,11 @@
+//! Typed, length-delimited message framing over async streams.
+//!
+//! [`crate::socket::TypedSocket`] wraps a bidirectional async stream and
+//! sends/receives MessagePack-serialized messages, each prefixed with a length
+//! so that back-to-back messages are parsed cleanly. A socket can be split
+//! into a [`crate::socket::TypedSender`] and
+//! [`crate::socket::TypedReceiver`] for independent ownership.
+
 use std::marker::PhantomData;
 
 use bytes::Bytes;
@@ -8,11 +16,18 @@ use futures::{SinkExt, StreamExt};
 
 use crate::CommError;
 
-pub struct TypedSocket<Tx, Rx, S>{
+/// A typed, length-delimited socket for sending and receiving messages over an
+/// async stream.
+///
+/// Messages of type `Tx` are serialized with MessagePack and framed with a
+/// length prefix before being written; incoming frames are deserialized into
+/// messages of type `Rx`. `S` is the underlying async read/write stream.
+///
+/// Use [`split`](Self::split) to divide ownership into a sender and receiver.
+pub struct TypedSocket<Tx, Rx, S> {
     framed: Framed<S, LengthDelimitedCodec>,
-    _phantom: PhantomData<fn(Tx) -> Rx>
+    _phantom: PhantomData<fn(Tx) -> Rx>,
 }
-
 
 impl<Tx, Rx, S> TypedSocket<Tx, Rx, S>
 where
@@ -20,6 +35,7 @@ where
     Tx: Serialize,
     Rx: DeserializeOwned,
 {
+    /// Wraps `stream` in a new [`TypedSocket`] using length-delimited framing.
     pub fn new(stream: S) -> Self {
         Self {
             framed: Framed::new(stream, LengthDelimitedCodec::new()),
@@ -27,12 +43,16 @@ where
         }
     }
 
+    /// Serializes `msg` with MessagePack and sends it over the socket.
     pub async fn send(&mut self, msg: &Tx) -> Result<(), CommError> {
         let raw = rmp_serde::encode::to_vec(msg)?;
         self.framed.send(Bytes::from(raw)).await?;
         Ok(())
     }
 
+    /// Receives the next message, deserializing it into `Rx`.
+    ///
+    /// Returns `Ok(None)` when the stream is closed cleanly with no more data.
     pub async fn recv(&mut self) -> Result<Option<Rx>, CommError> {
         match self.framed.next().await {
             Some(Ok(bytes)) => {
@@ -44,6 +64,8 @@ where
         }
     }
 
+    /// Splits the socket into an independent [`TypedSender`] and
+    /// [`TypedReceiver`], each owning one half of the underlying stream.
     pub fn split(self) -> (TypedSender<Tx, WriteHalf<S>>, TypedReceiver<Rx, ReadHalf<S>>) {
         let codec = self.framed.codec().clone();
         let io = self.framed.into_inner();
@@ -62,6 +84,7 @@ where
     }
 }
 
+/// The sending half of a [`TypedSocket`].
 pub struct TypedSender<Tx, W> {
     writer: FramedWrite<W, LengthDelimitedCodec>,
     _phantom: PhantomData<fn(Tx)>,
@@ -72,6 +95,7 @@ where
     W: AsyncWrite + Unpin,
     Tx: Serialize,
 {
+    /// Serializes `msg` with MessagePack and sends it over the socket.
     pub async fn send(&mut self, msg: &Tx) -> Result<(), CommError> {
         let raw = rmp_serde::encode::to_vec(msg)?;
         self.writer.send(Bytes::from(raw)).await?;
@@ -79,6 +103,7 @@ where
     }
 }
 
+/// The receiving half of a [`TypedSocket`].
 pub struct TypedReceiver<Rx, R> {
     reader: FramedRead<R, LengthDelimitedCodec>,
     _phantom: PhantomData<fn() -> Rx>,
@@ -89,6 +114,9 @@ where
     R: AsyncRead + Unpin,
     Rx: DeserializeOwned,
 {
+    /// Receives the next message, deserializing it into `Rx`.
+    ///
+    /// Returns `Ok(None)` when the stream is closed cleanly with no more data.
     pub async fn recv(&mut self) -> Result<Option<Rx>, CommError> {
         match self.reader.next().await {
             Some(Ok(bytes)) => Ok(Some(rmp_serde::decode::from_slice(&bytes)?)),
